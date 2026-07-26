@@ -9,6 +9,7 @@ import { createRouterFromConfig, createRouterFromFile } from "./config.js";
 import { type ProviderQuotaResult, probeQuota, QUOTA_POLICY_AS_OF } from "./quota.js";
 import { type ModelRouter, pickBestModelPerProvider } from "./router.js";
 import {
+  type AggregatedUsage,
   type ChatMessage,
   type ChatRequest,
   type DiscoveredModel,
@@ -16,11 +17,16 @@ import {
   type ModelTier,
   type SortDimension,
 } from "./types.js";
+import { FileUsageStore } from "./usageStore.js";
 
 interface CommonOptions {
   config?: string;
   envFile?: string[];
   freeOnly?: boolean;
+  // When false, the CLI does not attach a FileUsageStore (no ~/.flr/usage.jsonl
+  // writes). Default (undefined) records usage so `flr stats` has data.
+  usage?: boolean;
+  usageFile?: string;
 }
 
 // Coerces a parseArgs `multiple` value (string | string[] | undefined) down to
@@ -55,6 +61,8 @@ function chatOptions() {
     "sort-by": { type: "string" as const },
     stats: { type: "boolean" as const },
     "stats-by": { type: "string" as const },
+    "no-usage": { type: "boolean" as const },
+    "usage-file": { type: "string" as const },
     "max-tokens": { type: "string" as const },
     temperature: { type: "string" as const },
     system: { type: "string" as const },
@@ -87,6 +95,9 @@ async function main(): Promise<void> {
       return;
     case "broadcast":
       await runBroadcast(rest);
+      return;
+    case "stats":
+      await runStats(rest);
       return;
     case "quota":
       await runQuota(rest);
@@ -141,6 +152,7 @@ async function runChat(argv: string[]): Promise<void> {
     config: values.config,
     envFile: envFileList(values["env-file"]),
     freeOnly: resolveFreeOnly(values),
+    ...resolveUsage(values),
   });
 
   const response = await router.chat(buildChatRequest(values, prompt));
@@ -160,6 +172,7 @@ async function runStream(argv: string[]): Promise<void> {
     config: values.config,
     envFile: envFileList(values["env-file"]),
     freeOnly: resolveFreeOnly(values),
+    ...resolveUsage(values),
   });
 
   let lastProvider = "";
@@ -188,6 +201,7 @@ async function runRace(argv: string[]): Promise<void> {
     config: values.config,
     envFile: envFileList(values["env-file"]),
     freeOnly: resolveFreeOnly(values),
+    ...resolveUsage(values),
   });
 
   const started = Date.now();
@@ -218,6 +232,7 @@ async function runModels(argv: string[]): Promise<void> {
     config: values.config,
     envFile: envFileList(values["env-file"]),
     freeOnly: resolveFreeOnly(values),
+    ...resolveUsage(values),
   });
 
   const models = await router.listModels();
@@ -265,6 +280,8 @@ async function runBroadcast(argv: string[]): Promise<void> {
       "max-input-cost": { type: "string" },
       "sort-by": { type: "string" },
       "stats-by": { type: "string" },
+      "no-usage": { type: "boolean" },
+      "usage-file": { type: "string" },
     },
   });
 
@@ -278,6 +295,7 @@ async function runBroadcast(argv: string[]): Promise<void> {
     config: values.config,
     envFile: envFileList(values["env-file"]),
     freeOnly: resolveFreeOnly(values),
+    ...resolveUsage(values),
   });
 
   const allModels = await router.listModels();
@@ -349,6 +367,84 @@ async function runBroadcast(argv: string[]): Promise<void> {
   const okCount = results.filter((r) => r.ok).length;
   console.log(`Done: ${okCount}/${results.length} ok`);
   printUsage(router, values["stats-by"]);
+}
+
+async function runStats(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    allowPositionals: false,
+    options: {
+      by: { type: "string" },
+      since: { type: "string" },
+      "usage-file": { type: "string" },
+      json: { type: "boolean" },
+      daily: { type: "boolean" },
+      reset: { type: "boolean" },
+    },
+  });
+
+  const store = new FileUsageStore({ path: asString(values["usage-file"]) });
+
+  if (values.reset) {
+    store.reset();
+    console.log(`[stats] cleared ${store.path}`);
+    return;
+  }
+
+  const by = values.by === "model" ? "model" : "provider";
+  const since = parseSince(asString(values.since));
+  const agg = await store.query({ by, ...(since !== undefined ? { since } : {}) });
+
+  if (values.json) {
+    // The exact shape a future dashboard / `jq` pipeline would consume.
+    console.log(JSON.stringify(agg, null, 2));
+    return;
+  }
+
+  renderStats(agg, store.path, Boolean(values.daily));
+}
+
+// Parses a relative window like "7d" / "24h" / "30m" into an absolute epoch-ms
+// lower bound. Rejects anything else so a typo doesn't silently show all history.
+function parseSince(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const match = /^(\d+)([dhm])$/.exec(value.trim());
+  if (!match) {
+    console.error(`Invalid --since "${value}". Use a relative window like 7d, 24h, or 30m.`);
+    process.exit(1);
+  }
+  const n = Number(match[1]);
+  const unitMs = match[2] === "d" ? 86_400_000 : match[2] === "h" ? 3_600_000 : 60_000;
+  return Date.now() - n * unitMs;
+}
+
+function renderStats(agg: AggregatedUsage, path: string, showDaily: boolean): void {
+  if (agg.entryCount === 0) {
+    console.log(`[stats] no usage recorded yet (${path})`);
+    return;
+  }
+  const t = agg.totals;
+  const okRate = t.requests > 0 ? Math.round((t.successes / t.requests) * 100) : 0;
+  const window = agg.since ? `  since ${new Date(agg.since).toISOString()}` : "";
+  console.log(`Usage by ${agg.by}${window}  —  ${path}`);
+  console.log(
+    `Total: req=${t.requests} ok=${t.successes} err=${t.errors} (${okRate}% ok)  ` +
+      `tokens=${t.totalTokens} (prompt=${t.promptTokens} out=${t.completionTokens})\n`,
+  );
+  for (const r of agg.rows) {
+    console.log(
+      `  ${r.key.padEnd(48)} req=${r.requests} ok=${r.successes} err=${r.errors}  ` +
+        `tokens=${r.totalTokens} (prompt=${r.promptTokens} out=${r.completionTokens})  avg=${r.avgLatencyMs}ms`,
+    );
+  }
+  if (showDaily && agg.daily.length > 0) {
+    console.log(`\nDaily:`);
+    for (const d of agg.daily) {
+      console.log(
+        `  ${d.date}  req=${d.requests} ok=${d.successes} err=${d.errors}  tokens=${d.totalTokens}`,
+      );
+    }
+  }
 }
 
 async function runQuota(argv: string[]): Promise<void> {
@@ -490,10 +586,26 @@ async function bootstrap(options: CommonOptions): Promise<ModelRouter> {
     process.exit(1);
   }
 
+  // Persist usage to ~/.flr/usage.jsonl by default so `flr stats` accumulates
+  // across invocations; --no-usage opts out. The store is a pure sink — the
+  // router's routing decisions still run off its own in-memory stats.
+  const usageStore =
+    options.usage === false ? undefined : new FileUsageStore({ path: options.usageFile });
+
   // createRouterFromFile runs zod, so config errors surface as readable messages
   // instead of raw JSON SyntaxErrors. We pass the env-filtered provider list
   // through so partial env files don't break the whole router.
-  return createRouterFromConfig({ ...rawConfig, ...overrides, providers });
+  return createRouterFromConfig({ ...rawConfig, ...overrides, providers }, { usageStore });
+}
+
+function resolveUsage(values: Record<string, unknown>): {
+  usage?: boolean;
+  usageFile?: string;
+} {
+  return {
+    usage: values["no-usage"] === true ? false : undefined,
+    usageFile: asString(values["usage-file"]),
+  };
 }
 
 function resolveConfigPath(explicit?: string): string {
@@ -707,6 +819,7 @@ Commands:
   race <prompt>       Fire every candidate in parallel, first success wins
   models              List every callable model, grouped by provider
   broadcast <prompt>  Fire every candidate in parallel, print all responses
+  stats               Show persisted usage (across runs) by provider or model
   quota               Show free-tier quota / balance per provider
 
 Common flags:
@@ -714,6 +827,8 @@ Common flags:
   --env-file <path>     Load an extra env file into process.env (repeatable)
   --free-only           Only route to models flagged free (default from config)
   --no-free-only        Route to any model (paid included)
+  --no-usage            Don't persist usage for this run (skip ~/.flr/usage.jsonl)
+  --usage-file <path>   Override the usage log path (default: $FLR_USAGE_FILE or ~/.flr/usage.jsonl)
 
 Env file resolution (loaded top-down, first-set wins; process.env always beats files):
   1. --env-file <path>          explicit CLI args
@@ -747,6 +862,14 @@ models flags:
 race flags:
   --per-provider        Race one best-quality model per provider (dedup fan-out)
 
+stats flags:
+  --by <provider|model> Group persisted usage by provider (default) or model
+  --since <window>      Only count calls newer than a relative window (7d, 24h, 30m)
+  --daily               Also print the per-day time-series
+  --json                Emit the raw aggregate JSON (same shape a dashboard reads)
+  --reset               Clear the persisted usage log and exit
+  --usage-file <path>   Read from a specific usage log (default: ~/.flr/usage.jsonl)
+
 quota flags:
   --probe               Also send a 1-token chat to each provider's first free
                         model and report OK / rate-limited / unauthorized.
@@ -763,6 +886,12 @@ Usage tracking:
   Every command tallies per-provider/per-model requests, successes, errors,
   and token usage in memory. chat/race/stream print the table when --stats is
   passed; broadcast prints it automatically at the end.
+
+  That in-memory table only covers the current run. In addition, chat/stream/
+  race/broadcast append each call to ~/.flr/usage.jsonl (disable with --no-usage),
+  and \`flr stats\` reads that log back for a cross-run summary — by provider or
+  model, optionally windowed (--since) or as a daily series (--daily). Use
+  \`flr stats --json\` for the machine-readable aggregate.
 `);
 }
 

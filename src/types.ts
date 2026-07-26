@@ -219,6 +219,104 @@ export interface UsageStats {
   cooldownUntil?: number;
 }
 
+// ── Persistent usage tracking ────────────────────────────────────────────────
+// The router keeps rolling in-memory UsageStats (above) for routing decisions
+// (cooldown, latency sort). A UsageStore is a separate, optional sink that
+// records one append-only event per call so usage survives across process exits
+// and can be aggregated later (CLI `flr stats`, or a future dashboard reading
+// the same store). Kept as an interface here — no IO — so the router core stays
+// free of node:fs and portable to Workers; the file-backed impl lives in
+// usageStore.ts and is only pulled in by the CLI.
+
+/**
+ * One recorded call. Append-only: `aggregate()` re-buckets these by provider or
+ * model and by day, so a single entry carries everything needed for both views.
+ * `ts` is the full epoch-ms timestamp (fidelity for any future bucketing
+ * granularity); errors carry zero tokens and `latencyMs: 0`.
+ */
+export interface UsageEntry {
+  ts: number;
+  provider: string;
+  model: string;
+  ok: boolean;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  latencyMs: number;
+}
+
+/** Narrows an aggregation to a grouping, a time window, and/or one provider. */
+export interface UsageFilter {
+  by?: "provider" | "model";
+  /** Inclusive lower bound, epoch ms. */
+  since?: number;
+  /** Inclusive upper bound, epoch ms. */
+  until?: number;
+  provider?: string;
+}
+
+/** One grouped row: totals for a provider (or `provider/model`). */
+export interface UsageAggregateRow {
+  key: string;
+  requests: number;
+  successes: number;
+  errors: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  /** Mean latency over successful calls only (matches UsageStats semantics). */
+  avgLatencyMs: number;
+}
+
+/** One point in the daily time-series (UTC date). The evolvable payload a
+ * dashboard renders as a chart; the CLI may print only a summary of it. */
+export interface DailyUsagePoint {
+  date: string;
+  requests: number;
+  successes: number;
+  errors: number;
+  totalTokens: number;
+}
+
+export interface UsageTotals {
+  requests: number;
+  successes: number;
+  errors: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+/**
+ * The single shape both `flr stats` and any future HTTP endpoint return. Produced
+ * by the pure `aggregate()` function so rendering (terminal / JSON / web) never
+ * re-implements the counting.
+ */
+export interface AggregatedUsage {
+  by: "provider" | "model";
+  /** Grouped rows, sorted by totalTokens descending. */
+  rows: UsageAggregateRow[];
+  /** Daily buckets, ascending by date. */
+  daily: DailyUsagePoint[];
+  totals: UsageTotals;
+  /** Number of raw entries that passed the filter. */
+  entryCount: number;
+  since?: number;
+  until?: number;
+}
+
+/**
+ * Pluggable usage sink. `record` must be best-effort — it runs in the chat hot
+ * path and must never throw or block it (implementations swallow their own IO
+ * errors; the router also guards). `query` reads back an aggregate; `reset`
+ * clears history.
+ */
+export interface UsageStore {
+  record(entry: UsageEntry): void | Promise<void>;
+  query(filter?: UsageFilter): Promise<AggregatedUsage>;
+  reset(): void | Promise<void>;
+}
+
 export interface ModelCapabilities {
   chat?: boolean;
   tools?: boolean;
@@ -300,4 +398,11 @@ export interface RouterOptions {
    * randomizes its candidate order unless the request sets shuffle:false.
    */
   shuffle?: boolean;
+  /**
+   * Optional persistent usage sink. When set, the router emits one UsageEntry
+   * per call (success or error) in addition to its in-memory stats. Undefined
+   * (the default) means no persistence — pure library/Workers use is unchanged
+   * and never touches the filesystem. The CLI wires a FileUsageStore here.
+   */
+  usageStore?: UsageStore;
 }

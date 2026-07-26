@@ -5,7 +5,7 @@ import { AnthropicMessagesProvider } from "./providers/anthropic.js";
 import { CloudflareWorkersAIProvider } from "./providers/cloudflare.js";
 import { OpenAICompatibleProvider } from "./providers/openaiCompatible.js";
 import { ModelRouter } from "./router.js";
-import type { ProviderAdapter, RouterOptions } from "./types.js";
+import type { ProviderAdapter, RouterOptions, UsageStore } from "./types.js";
 import { MODEL_TIERS, type ModelTier } from "./types.js";
 
 const tierEnum = z.enum(MODEL_TIERS as [ModelTier, ...ModelTier[]]);
@@ -77,12 +77,24 @@ const configSchema = z.object({
 
 export type RouterConfig = z.infer<typeof configSchema>;
 
-export async function createRouterFromFile(path: string): Promise<ModelRouter> {
-  const raw = await readFile(path, "utf8");
-  return createRouterFromConfig(JSON.parse(raw));
+// Non-serializable, runtime-only wiring that can't live in the JSON config
+// (e.g. a UsageStore instance). Kept separate so the config file stays pure data.
+export interface RouterRuntimeOptions {
+  usageStore?: UsageStore;
 }
 
-export function createRouterFromConfig(input: unknown): ModelRouter {
+export async function createRouterFromFile(
+  path: string,
+  runtime?: RouterRuntimeOptions,
+): Promise<ModelRouter> {
+  const raw = await readFile(path, "utf8");
+  return createRouterFromConfig(JSON.parse(raw), runtime);
+}
+
+export function createRouterFromConfig(
+  input: unknown,
+  runtime?: RouterRuntimeOptions,
+): ModelRouter {
   const config = configSchema.parse(input);
   const providers: ProviderAdapter[] = config.providers.flatMap((provider): ProviderAdapter[] => {
     if (provider.type === "openai-compatible") {
@@ -149,6 +161,7 @@ export function createRouterFromConfig(input: unknown): ModelRouter {
     timeoutMs: config.timeoutMs,
     catalogTtlMs: config.catalogTtlMs,
     shuffle: config.shuffle,
+    usageStore: runtime?.usageStore,
   };
 
   return new ModelRouter(options);

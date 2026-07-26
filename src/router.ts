@@ -14,7 +14,9 @@ import {
   type RetryPolicy,
   type RouterOptions,
   type SortDimension,
+  type UsageEntry,
   type UsageStats,
+  type UsageStore,
 } from "./types.js";
 
 interface Candidate {
@@ -89,6 +91,8 @@ export class ModelRouter {
 
   private readonly cooldownThreshold: number;
 
+  private readonly usageStore?: UsageStore;
+
   constructor(options: RouterOptions) {
     this.providers = options.providers;
     this.retry = {
@@ -103,6 +107,7 @@ export class ModelRouter {
     // 0 disables caching (re-discover every call); otherwise honour the TTL.
     this.catalogTtlMs = options.catalogTtlMs ?? DEFAULT_CATALOG_TTL_MS;
     this.shuffle = options.shuffle ?? false;
+    this.usageStore = options.usageStore;
   }
 
   async listModels(options: { refresh?: boolean } = {}): Promise<DiscoveredModel[]> {
@@ -411,6 +416,18 @@ export class ModelRouter {
         stats.totalTokens += response.usage.totalTokens ?? 0;
       }
     }
+    // One persistent entry per call (not per map) — aggregate() re-buckets by
+    // provider or model from the provider+model pair carried on the entry.
+    this.emitUsage({
+      ts: Date.now(),
+      provider: providerName,
+      model: modelId,
+      ok: true,
+      promptTokens: response.usage?.promptTokens ?? 0,
+      completionTokens: response.usage?.completionTokens ?? 0,
+      totalTokens: response.usage?.totalTokens ?? 0,
+      latencyMs,
+    });
   }
 
   private recordError(
@@ -438,6 +455,33 @@ export class ModelRouter {
         // of upstream degradation, just a bad request for this model.
         stats.consecutiveErrors = 0;
       }
+    }
+    // Errors carry no token usage and no meaningful latency.
+    this.emitUsage({
+      ts: Date.now(),
+      provider: providerName,
+      model: modelId,
+      ok: false,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      latencyMs: 0,
+    });
+  }
+
+  // Best-effort persistence: a usage sink must never break a chat call. Guards
+  // against both synchronous throws and rejected promises from a custom store
+  // (our FileUsageStore is sync and swallows its own errors; third-party stores
+  // may not). Fire-and-forget — the hot path never awaits IO.
+  private emitUsage(entry: UsageEntry): void {
+    if (!this.usageStore) return;
+    try {
+      const result = this.usageStore.record(entry);
+      if (result && typeof (result as Promise<void>).catch === "function") {
+        (result as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // swallow — recording usage must not affect routing
     }
   }
 
@@ -596,11 +640,7 @@ export class ModelRouter {
         // freeOnly 过滤只作用于 discovered 模型(如 openrouter 的 :free 模型);
         // static 模型(包括 paid provider 的 free:false 声明)始终保留,
         // 使 paid-first 策略下 minimax 等 paid 模型不会被误过滤。
-        if (
-          this.freeOnly &&
-          !candidate.model.free &&
-          candidate.model.source === "discovered"
-        ) {
+        if (this.freeOnly && !candidate.model.free && candidate.model.source === "discovered") {
           return false;
         }
 
