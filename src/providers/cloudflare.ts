@@ -55,6 +55,9 @@ export class CloudflareWorkersAIProvider implements ProviderAdapter {
     }
   }
 
+  // Async to satisfy the ProviderAdapter interface: other providers discover
+  // models via a network call, but Cloudflare only exposes static config, so
+  // there is nothing to await here.
   async listModels(): Promise<DiscoveredModel[]> {
     return this.staticModels.map((model) => ({
       id: model.id,
