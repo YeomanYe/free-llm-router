@@ -29,6 +29,34 @@ export interface FanOutOptions {
 }
 
 const DEFAULT_CATALOG_TTL_MS = 5 * 60_000;
+const DEBUG_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
+
+function isDebugEnabled(): boolean {
+  const value = process.env.LLM_ROUTER_DEBUG ?? process.env.FREE_LLM_ROUTER_DEBUG;
+  return value !== undefined && DEBUG_ENV_VALUES.has(value.toLowerCase());
+}
+
+function debugLog(message: string): void {
+  if (!isDebugEnabled()) return;
+  console.error(`[free-llm-router] ${message}`);
+}
+
+function candidateLabel(candidate: Candidate): string {
+  const tier = candidate.model.tier ? ` tier=${candidate.model.tier}` : "";
+  return `${candidate.provider.name}/${candidate.model.id}${tier}`;
+}
+
+function errorSummary(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+
+  const details = error as Error & { status?: unknown; retryAfterMs?: unknown };
+  const suffixes = [
+    typeof details.status === "number" ? `status=${details.status}` : "",
+    typeof details.retryAfterMs === "number" ? `retryAfterMs=${details.retryAfterMs}` : "",
+  ].filter(Boolean);
+  const suffix = suffixes.length > 0 ? ` ${suffixes.join(" ")}` : "";
+  return `${error.name}: ${error.message}${suffix}`.replace(/\s+/g, " ").slice(0, 500);
+}
 
 // Fisher–Yates shuffle. Returns the same array reference, randomized in place.
 function shuffleInPlace<T>(arr: T[]): T[] {
@@ -119,8 +147,15 @@ export class ModelRouter {
     const candidates = await this.selectCandidates(request);
 
     if (candidates.length === 0) {
+      debugLog(`chat candidates tier=${request.tier ?? "any"} count=0`);
       throw new NoAvailableModelError();
     }
+
+    debugLog(
+      `chat candidates tier=${request.tier ?? "any"} count=${candidates.length} order=${candidates
+        .map(candidateLabel)
+        .join(", ")}`,
+    );
 
     let lastError: unknown;
 
@@ -235,22 +270,27 @@ export class ModelRouter {
     let lastError: unknown;
     for (let attempt = 0; attempt <= this.retry.maxRetries; attempt += 1) {
       const started = Date.now();
+      const attemptLabel = `${attempt + 1}/${this.retry.maxRetries + 1}`;
+      debugLog(`chat attempt ${candidateLabel(candidate)} attempt=${attemptLabel}`);
       try {
         const response = await candidate.provider.chat({
           ...effectiveRequest,
           model: candidate.model.id,
         });
-        this.recordSuccess(
-          candidate.provider.name,
-          candidate.model.id,
-          response,
-          Date.now() - started,
+        const elapsedMs = Date.now() - started;
+        this.recordSuccess(candidate.provider.name, candidate.model.id, response, elapsedMs);
+        debugLog(
+          `chat success ${candidateLabel(candidate)} attempt=${attemptLabel} durationMs=${elapsedMs}`,
         );
         return response;
       } catch (error) {
         lastError = error;
         const retryable = isRetryableError(error);
+        const elapsedMs = Date.now() - started;
         this.recordError(candidate.provider.name, candidate.model.id, retryable, error);
+        debugLog(
+          `chat failure ${candidateLabel(candidate)} attempt=${attemptLabel} durationMs=${elapsedMs} retryable=${retryable} error=${errorSummary(error)}`,
+        );
         if (!retryable) break;
         if (attempt < this.retry.maxRetries) {
           await sleep(this.retry.baseDelayMs * attempt);
